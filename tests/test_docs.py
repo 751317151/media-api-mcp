@@ -1,7 +1,9 @@
 import json
 import re
+import tomllib
 import unittest
 
+from media_api_mcp import __version__
 from media_api_mcp.settings import Operation, Settings
 
 from .support import ROOT
@@ -29,3 +31,7 @@ class TestDocs(unittest.TestCase):
         self.assertEqual(set(published["properties"]), set(current["properties"]))
         for name, obj in current["$defs"].items():
             self.assertEqual(set(published["$defs"][name]["properties"]), set(obj["properties"]))
+
+    def test_package_version(self):
+        metadata = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
+        self.assertEqual(metadata["project"]["version"], __version__)

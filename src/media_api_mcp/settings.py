@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Literal, Self
 from urllib.parse import urlsplit
@@ -15,6 +15,13 @@ SERVICE = "media-api-mcp"
 NAME = r"^[a-zA-Z][a-zA-Z0-9_-]{0,47}$"
 TOKEN = r"^[A-Za-z_][A-Za-z0-9_-]{0,79}$"
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+IMAGE_DATA = {"image", "images", "data_uri", "data_uris"}
+IMAGE_VARS = IMAGE_DATA | {"image_mime"}
+TEMPLATE_VARS = IMAGE_VARS | {"model", "prompt", "n", "size", "width", "height", "response_format"}
+
+
+class ConfigIssue(ValueError):
+    """Static configuration advice safe to include in CLI and tool errors."""
 
 
 class Problem(Exception):
@@ -72,8 +79,10 @@ class Poll(Model):
     def same_origin(self) -> Self:
         if self.path.count("{id}") != 1 or not valid_route(self.path):
             raise ValueError("Use a relative status path with {id}")
-        if not self.id or not self.state or not self.ready:
-            raise ValueError("Incomplete polling configuration")
+        if not self.id.strip() or not self.state.strip() or not self.ready:
+            raise ConfigIssue("Provide poll.id, poll.state and at least one ready state.")
+        if set(self.ready).intersection(self.failed) or any(not s.strip() for s in self.ready + self.failed):
+            raise ConfigIssue("Use distinct, nonempty values for poll.ready and poll.failed.")
         return self
 
 
@@ -100,48 +109,42 @@ class Operation(Model):
     result: ResultMap = Field(default_factory=ResultMap)
     poll: Poll | None = None
 
+    @cached_property
+    def variables(self) -> frozenset[str]:
+        """Follow the same values as render(). Object keys are never interpolated."""
+        names = set()
+
+        def visit(obj):
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if k.lower().replace("-", "_") in (
+                        "api_key",
+                        "apikey",
+                        "access_token",
+                        "authorization",
+                        "password",
+                    ):
+                        raise ConfigIssue("Use local credentials instead of a request body field.")
+                    visit(v)
+            elif isinstance(obj, list):
+                for v in obj:
+                    visit(v)
+            elif isinstance(obj, str):
+                names.update(re.findall(r"\{\{(.*?)\}\}", obj))
+
+        visit(self.body)
+        return frozenset(names)
+
     @model_validator(mode="after")
     def valid_operation(self) -> Self:
         if not valid_route(self.path):
             raise ValueError("Path must be relative to base_url")
-        if self.body is not None:
-
-            def visit(obj):
-                if isinstance(obj, dict):
-                    for k, v in obj.items():
-                        if k.lower().replace("-", "_") in (
-                            "api_key",
-                            "apikey",
-                            "access_token",
-                            "authorization",
-                            "password",
-                        ):
-                            raise ValueError("Use local credentials")
-                        visit(v)
-                elif isinstance(obj, list):
-                    for v in obj:
-                        visit(v)
-                elif isinstance(obj, str):
-                    for key in re.findall(r"\{\{(.*?)\}\}", obj):
-                        if key not in {
-                            "model",
-                            "prompt",
-                            "n",
-                            "size",
-                            "width",
-                            "height",
-                            "response_format",
-                            "images",
-                            "image",
-                            "data_uris",
-                            "data_uri",
-                            "image_mime",
-                        }:
-                            raise ValueError("Unknown template variable")
-
-            visit(self.body)
-            if "{{prompt}}" not in json.dumps(self.body):
-                raise ValueError("Custom image requests must include {{prompt}}")
+        if self.poll and not (self.result.url.strip() or self.result.base64.strip()):
+            raise ConfigIssue("Configure result.url or result.base64 for a polled JSON response.")
+        if self.variables - TEMPLATE_VARS:
+            raise ConfigIssue("Unknown template variable. Check body placeholders.")
+        if self.body is not None and "prompt" not in self.variables:
+            raise ConfigIssue("Include {{prompt}} in a body value.")
         return self
 
 
@@ -156,9 +159,16 @@ class Images(Model):
     def has_action(self) -> Self:
         if not self.generate and not self.edit:
             raise ValueError("Configure at least one image operation")
-        if self.edit and self.edit.transport == "json":
-            if not re.search(r"\{\{(?:image|images|data_uris?)\}\}", json.dumps(self.edit.body)):
-                raise ValueError("Pass an image placeholder for JSON editing")
+        for op in (self.generate, self.edit):
+            if op is None:
+                continue
+            if self.response_format == "omit" and "response_format" in op.variables:
+                raise ConfigIssue("Remove {{response_format}} when images.response_format is omit.")
+            if op is self.edit and op.transport == "json":
+                if not op.variables & IMAGE_DATA:
+                    raise ConfigIssue("Include an image placeholder in a JSON edit body value.")
+            elif op.variables & IMAGE_VARS:
+                raise ConfigIssue("Image placeholders are only available for JSON editing.")
         dimensions(self.size)
         return self
 
@@ -180,7 +190,10 @@ class Profile(Model):
     timeout: int = Field(default=660, ge=10, le=3600)
 
     @model_validator(mode="after")
-    def validate_origin(self) -> Self:
+    def validate_profile(self) -> Self:
+        for op in (self.images.generate, self.images.edit):
+            if op and op.poll and op.poll.interval >= self.timeout:
+                raise ConfigIssue("Set poll.interval below the profile timeout to allow the first query.")
         u = urlsplit(self.base_url)
         if (
             not u.hostname
@@ -229,7 +242,8 @@ def load() -> Settings:
     except FileNotFoundError:
         raise Problem("No local config. Run media-api-mcp init, then media-api-mcp doctor.") from None
     except ValidationError as exc:
-        issue = exc.errors(include_input=False, include_context=False, include_url=False)[0]
+        issue = exc.errors(include_input=False, include_url=False)[0]
+        advice = issue.get("ctx", {}).get("error")
         safe_path = ".".join(
             str(x)
             for x in issue["loc"]
@@ -258,6 +272,8 @@ def load() -> Settings:
                 "timeout",
             }
         )
+        if isinstance(advice, ConfigIssue):
+            raise Problem(f"Invalid local configuration near {safe_path or 'root'}. {advice}") from None
         raise Problem(
             "Invalid local configuration near "
             + (safe_path or "root")

@@ -5,14 +5,17 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from contextlib import ExitStack
+from dataclasses import dataclass
+from pathlib import Path
 
 from mcp import types
 from mcp.server.fastmcp import Context, FastMCP
 
 from . import __version__, adapters, images, receipts
 from .local import auth_headers, workspace
-from .settings import Problem, dimensions, load
-from .transport import Transfer, api_call
+from .settings import Operation, Problem, Profile, dimensions, load
+from .transport import Transfer, api_call, provider_client
 
 for logger in ("httpx", "httpcore"):
     logging.getLogger(logger).disabled = True
@@ -42,7 +45,8 @@ def result(message, extra=None, thumbs=(), error=False):
 
 
 def finished(trace: Transfer, errors: list[str], thumbs=()):
-    lines = [f"Saved {len(trace.saved)} image(s).", *trace.saved, *errors]
+    files = [f"{size}  {path}" for size, path in trace.saved]
+    lines = [f"Saved {len(files)} image(s).", *files, *errors, *trace.warnings]
     if trace.codes:
         lines.append("Use media_recover with receipt " + ", ".join(trace.codes) + ".")
     if errors and trace.submitted:
@@ -53,9 +57,10 @@ def finished(trace: Transfer, errors: list[str], thumbs=()):
     return result(
         "\n".join(lines),
         {
-            "files": [v.split("  ", 1)[1] for v in trace.saved],
+            "files": [path for _, path in trace.saved],
             "receipts": trace.codes,
             "errors": errors,
+            "warnings": trace.warnings,
             "submitted": trace.submitted,
             "events": trace.events,
         },
@@ -78,7 +83,7 @@ async def media_status(project_dir: str = "", ctx: Context = None) -> types.Call
         ]
         for name, profile in cfg.profiles.items():
             try:
-                auth_headers(name, profile)
+                await asyncio.to_thread(auth_headers, name, profile)
                 ready = True
             except Problem:
                 ready = False
@@ -99,7 +104,7 @@ async def media_status(project_dir: str = "", ctx: Context = None) -> types.Call
         data = {"version": __version__, "default": cfg.default, "profiles": info}
         try:
             _, out = await workspace(project_dir, ctx, cfg.output)
-            codes = receipts.pending(out)
+            codes = await asyncio.to_thread(receipts.pending, out)
             data.update(output=str(out), receipts=codes)
             lines.append("Output " + str(out))
             if codes:
@@ -116,32 +121,93 @@ async def media_status(project_dir: str = "", ctx: Context = None) -> types.Call
         return result("Unable to check local settings. Run media-api-mcp doctor.", error=True)
 
 
-async def obtain(obj, op, profile, headers, trace, output, name, action, preview, n, existing=""):
-    ticket = existing
-    if op.poll:
-        if existing:
-            job = obj
-        else:
-            job = adapters.job_id(obj, op)
-            ticket = receipts.remember(output, "poll", job, name, action, profile.endpoint(op.poll.path))
-            if ticket:
-                trace.codes.append(ticket)
+@dataclass
+class ImageTask:
+    name: str
+    profile: Profile
+    action: str
+    op: Operation
+    output: Path
+    preview: bool
+    trace: Transfer
+
+    async def submit(self, root: Path, paths: list[str], prompt: str, size: str, n: int):
+        headers = await asyncio.to_thread(auth_headers, self.name, self.profile)
+
+        def prepare():
+            uploads = images.inputs_for(root, paths) if self.action == "edit" else []
+            return adapters.request(self.profile, self.op, prompt, size, n, uploads)
+
+        args = await asyncio.to_thread(prepare) if self.action == "edit" else prepare()
+        ticket = ""
+        with ExitStack() as claims:
+            async with provider_client() as client:
+                url = self.profile.endpoint(self.op.path)
+                obj = await api_call("POST", url, headers, self.trace, client=client, **args)
+                # Release upload buffers before a potentially long polling or download phase.
+                del args
+                if self.op.poll:
+                    job = adapters.job_id(obj, self.op)
+                    self.trace.mark("Store job receipt")
+                    ticket = await receipts.commit(
+                        receipts.track,
+                        self.trace,
+                        self.output,
+                        "poll",
+                        job,
+                        self.name,
+                        self.action,
+                        self.profile.endpoint(self.op.poll.path),
+                        claims=claims,
+                        n=n,
+                    )
+                    obj = await self.poll(client, headers, job, ticket)
+            return await self.deliver(obj, n, ticket)
+
+    async def resume(self, entry: dict, ticket: str):
+        if entry.get("covered") and entry.get("mapping") != self.op.result.model_dump():
+            raise Problem("Original result mapping changed. Restore it before resuming a partial batch.")
+        headers = await asyncio.to_thread(auth_headers, self.name, self.profile)
+        async with provider_client() as client:
+            obj = await self.poll(client, headers, entry["value"], ticket)
+        return await self.deliver(obj, entry.get("n"), ticket, entry.get("covered", ()))
+
+    async def poll(self, client, headers, job: str, ticket: str):
         try:
-            obj = await adapters.poll(profile, op, job, headers, trace)
+            return await adapters.poll(self.profile, self.op, job, headers, self.trace, client)
         except adapters.JobFailed:
             if ticket:
-                receipts.forget(ticket)
-                trace.codes.remove(ticket)
+                await receipts.commit(receipts.retire, self.trace, ticket)
             raise
-    trace.mark("Extract images")
-    assets = adapters.results(obj, op, n)
-    errors, thumbs = await images.deliver(assets, output, trace, preview)
-    if len(assets) != n and not existing:
-        errors.append(f"Provider returned {len(assets)} of {n} requested images.")
-    if ticket and (not errors or trace.saved or len(trace.codes) > 1):
-        receipts.forget(ticket)
-        trace.codes.remove(ticket)
-    return finished(trace, errors, thumbs)
+
+    async def deliver(self, obj, n: int | None, ticket: str, covered=()):
+        trace = self.trace
+        trace.mark("Extract images")
+        limit = n if n is not None else self.profile.images.max_count
+        assets = adapters.results(obj, self.op, limit)
+        previous = {tuple(position) for position in covered}
+        total = len(previous | {asset.position for asset in assets})
+        if total > limit:
+            raise Problem("Image positions changed. Check the result mapping and provider history.")
+        if n is None:
+            # Older receipts did not store the requested count.
+            trace.warnings.append("Legacy receipt. The original image count cannot be verified.")
+            n = total
+        progress = (
+            receipts.PollProgress(ticket, n, previous, self.op.result.model_dump()) if ticket else None
+        )
+        try:
+            errors, thumbs = await images.deliver(
+                assets, self.output, trace, self.preview, progress=progress
+            )
+        finally:
+            if progress and not progress.complete and not await progress.ensure_persisted(self.output):
+                trace.warnings.append(
+                    "Could not update recovery progress. Check saved files before recovery."
+                )
+        if total < n:
+            errors.append(f"Provider returned {total} of {n} requested images.")
+        return finished(trace, errors, thumbs)
 
 
 async def submit(action, prompt, paths, profile_name, project_dir, size, n, preview, ctx):
@@ -161,11 +227,8 @@ async def submit(action, prompt, paths, profile_name, project_dir, size, n, prev
             raise Problem("Check prompt length (1 to 12000 characters) and profile max_count.")
         async with asyncio.timeout(profile.timeout):
             root, out = await workspace(project_dir, ctx, cfg.output, True)
-            uploads = await asyncio.to_thread(images.inputs_for, root, paths) if action == "edit" else []
-            args = adapters.request(profile, op, prompt.strip(), size, n, uploads)
-            headers = auth_headers(name, profile)
-            obj = await api_call("POST", profile.endpoint(op.path), headers, trace, **args)
-            return await obtain(obj, op, profile, headers, trace, out, name, action, preview, n)
+            task = ImageTask(name, profile, action, op, out, preview, trace)
+            return await task.submit(root, paths, prompt.strip(), size, n)
     except Exception as exc:
         return finished(trace, [trace.detail(exc)])
 
@@ -216,35 +279,25 @@ async def media_recover(
     try:
         cfg = load()
         _, out = await workspace(project_dir, ctx, cfg.output, True)
-        receipts.expire()
-        entry = receipts.recall(out, receipt)
-        if not entry:
-            raise Problem("No matching receipt. Check project, expiry and provider history.")
-        trace.codes.append(receipt)
-        if entry["kind"] == "download":
-            async with asyncio.timeout(480):
-                errors, thumbs = await images.deliver(
-                    [adapters.Asset("url", entry["value"])], out, trace, preview, receipt
-                )
-                return finished(trace, errors, thumbs)
-        name, profile = cfg.select(entry["profile"])
-        action = entry["operation"]
-        op = getattr(profile.images, action)
-        if not op or not op.poll or profile.endpoint(op.poll.path) != entry["endpoint"]:
-            raise Problem("Original poll configuration changed. Check the local profile.")
-        async with asyncio.timeout(profile.timeout):
-            return await obtain(
-                entry["value"],
-                op,
-                profile,
-                auth_headers(name, profile),
-                trace,
-                out,
-                name,
-                action,
-                preview,
-                profile.images.max_count,
-                receipt,
-            )
+        await asyncio.to_thread(receipts.expire)
+        with receipts.claim(receipt):
+            entry = await asyncio.to_thread(receipts.recall, out, receipt)
+            if not entry:
+                raise Problem("No matching receipt. Check project, expiry and provider history.")
+            trace.codes.append(receipt)
+            if entry["kind"] == "download":
+                async with asyncio.timeout(480):
+                    errors, thumbs = await images.deliver(
+                        [adapters.Asset("url", entry["value"])], out, trace, preview, receipt
+                    )
+                    return finished(trace, errors, thumbs)
+            name, profile = cfg.select(entry["profile"])
+            action = entry["operation"]
+            op = getattr(profile.images, action)
+            if not op or not op.poll or profile.endpoint(op.poll.path) != entry["endpoint"]:
+                raise Problem("Original poll configuration changed. Check the local profile.")
+            async with asyncio.timeout(profile.timeout):
+                task = ImageTask(name, profile, action, op, out, preview, trace)
+                return await task.resume(entry, receipt)
     except Exception as exc:
         return finished(trace, [trace.detail(exc)])

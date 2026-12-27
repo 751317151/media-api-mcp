@@ -8,6 +8,7 @@ import json
 import re
 import socket
 import time
+from contextlib import asynccontextmanager, nullcontext
 
 import httpx
 
@@ -15,6 +16,7 @@ from .settings import Problem
 
 LIMIT = 24 * 1024 * 1024
 MAX_JSON = 96 * 1024 * 1024
+THREADED_JSON = 1024 * 1024
 REDIRECTS = {301, 302, 303, 307, 308}
 
 
@@ -25,13 +27,22 @@ class Transfer:
         self.count = 0
         self.submitted = False
         self.codes = []
-        self.saved = []
+        self.saved: list[tuple[str, str]] = []
+        self.warnings = []
         self.events = []
+        self.label = ""
+
+    def for_image(self, index: int) -> Transfer:
+        """Keep concurrent byte counts separate, sharing only the event timeline."""
+        child = Transfer()
+        child.start, child.events = self.start, self.events
+        child.label = f"Image {index} | "
+        return child
 
     def mark(self, stage: str):
         self.stage = stage
         if len(self.events) < 256:
-            self.events.append(f"{time.monotonic() - self.start:.2f}s {stage}")
+            self.events.append(f"{time.monotonic() - self.start:.2f}s {self.label}{stage}")
 
     def detail(self, exc: Exception) -> str:
         if isinstance(exc, Problem):
@@ -129,26 +140,51 @@ def length(response: httpx.Response, maximum: int) -> int | None:
     return int(size)
 
 
-async def api_call(method: str, url: str, headers: dict, trace: Transfer, **kwargs) -> dict | list | bytes:
+@asynccontextmanager
+async def http_client(timeout: httpx.Timeout):
+    # Initializing an HTTPS client can synchronously load the system certificate bundle.
+    client = await asyncio.to_thread(
+        httpx.AsyncClient, trust_env=False, timeout=timeout, follow_redirects=False
+    )
+    async with client:
+        yield client
+
+
+def provider_client():
+    """A task owns its provider pool. Downloads never enter this pool."""
+    return http_client(httpx.Timeout(600, connect=15, write=45, pool=15))
+
+
+async def api_call(
+    method: str,
+    url: str,
+    headers: dict,
+    trace: Transfer,
+    *,
+    client: httpx.AsyncClient | None = None,
+    **kwargs,
+) -> dict | list | bytes:
     # Endpoints come only from an explicit local profile. Never repeat a submission or
     # follow a redirect with API credentials. GET may only target a configured poll path.
     trace.count = 0
-    async with httpx.AsyncClient(
-        trust_env=False, timeout=httpx.Timeout(600, connect=15, write=45, pool=15), follow_redirects=False
-    ) as client:
-        trace.mark(method + " waiting for response headers")
+    pool = nullcontext(client) if client is not None else provider_client()
+    async with pool as client:
+        # Requests in this pool are sequential. Keep connection reuse independent of cookies.
+        client.cookies.clear()
+        fields = {
+            **headers,
+            "Accept-Encoding": "identity",
+            "Accept": "application/json, image/png, image/jpeg, image/webp",
+        }
         if method == "POST":
+            trace.mark("Prepare provider request")
+            request = await asyncio.to_thread(client.build_request, method, url, headers=fields, **kwargs)
             trace.submitted = True
-        async with client.stream(
-            method,
-            url,
-            headers={
-                **headers,
-                "Accept-Encoding": "identity",
-                "Accept": "application/json, image/png, image/jpeg, image/webp",
-            },
-            **kwargs,
-        ) as res:
+        else:
+            request = client.build_request(method, url, headers=fields, **kwargs)
+        trace.mark(method + " waiting for response headers")
+        res = await client.send(request, stream=True)
+        try:
             trace.mark(f"{method} HTTP {res.status_code} reading response")
             if not res.is_success:
                 raise Problem(f"Provider returned HTTP {res.status_code}.")
@@ -165,12 +201,17 @@ async def api_call(method: str, url: str, headers: dict, trace: Transfer, **kwar
                 return bytes(buf)
             trace.mark("Decode provider JSON")
             try:
-                parsed = json.loads(buf)
+                if len(buf) >= THREADED_JSON:
+                    parsed = await asyncio.to_thread(json.loads, buf)
+                else:
+                    parsed = json.loads(buf)
             except (UnicodeError, ValueError):
                 raise Problem("Invalid JSON. Check the response mapping or image content type.") from None
             if not isinstance(parsed, (list, dict)):
                 raise Problem("Expected an object, an array or a binary image response.")
             return parsed
+        finally:
+            await res.aclose()
 
 
 async def get_part(client, url, host, address, partial, trace):
@@ -214,9 +255,7 @@ async def download(raw: str, trace: Transfer, redirects: int = 0) -> bytes:
     for attempt in range(24):
         before = len(partial.body)
         try:
-            async with httpx.AsyncClient(
-                trust_env=False, timeout=httpx.Timeout(25, connect=12), follow_redirects=False
-            ) as client:
+            async with http_client(httpx.Timeout(25, connect=12)) as client:
                 return await get_part(client, url, host, addresses[attempt % len(addresses)], partial, trace)
         except ImageRedirect as redir:
             if redirects >= 3:

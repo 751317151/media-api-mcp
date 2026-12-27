@@ -24,6 +24,12 @@ class Input:
 class Asset:
     kind: str
     value: bytes | str
+    position: tuple[int, ...] = ()
+    fallback: str = ""
+
+    @property
+    def download_url(self) -> str:
+        return self.value if self.kind == "url" else self.fallback
 
 
 def indexed(obj, path: str):
@@ -58,17 +64,24 @@ def select(obj, path: str) -> list:
 def results(obj, op: Operation, maximum: int = 4) -> list[Asset]:
     if isinstance(obj, bytes):
         return [Asset("bytes", obj)]
-    # Prefer inline data for the same image, preserving URL-only siblings.
-    assets = {}
+    # Count slots, not representations. A malformed slot cannot displace a valid sibling.
+    assets: dict[tuple[int, ...], Asset] = {}
     for kind, path in (("url", op.result.url), ("base64", op.result.base64)):
         for position, value in indexed(obj, path):
             if value == "":
                 continue
-            if not isinstance(value, str) or (position not in assets and len(assets) >= maximum):
+            previous = assets.get(position)
+            if previous is None and len(assets) >= maximum:
                 raise Problem(
                     "Unexpected image count or shape. Check the configured result paths and provider history."
                 )
-            assets[position] = Asset("base64" if value.startswith("data:image/") else kind, value)
+            if not isinstance(value, str):
+                if previous is None:
+                    assets[position] = Asset("invalid", "", position)
+                continue
+            source = "base64" if value.startswith("data:image/") else kind
+            fallback = previous.value if previous and previous.kind == "url" else ""
+            assets[position] = Asset(source, value, position, fallback)
     if not assets:
         raise Problem(
             "Unexpected image count or shape. Check the configured result paths and provider history."
@@ -95,6 +108,24 @@ def render(value, variables):
     return re.sub(r"\{\{([a-z_]+)\}\}", lambda m: str(lookup(m[1])), value)
 
 
+def image_variables(names: frozenset[str], inputs: list[Input]) -> dict:
+    if len(inputs) > 1 and not names & {"images", "data_uris"}:
+        raise Problem("This JSON editing template accepts a single image only.")
+    encoded, uris = [], []
+    for i, item in enumerate(inputs):
+        data = base64.b64encode(item.data).decode("ascii")
+        if "images" in names or (i == 0 and "image" in names):
+            encoded.append(data)
+        if "data_uris" in names or (i == 0 and "data_uri" in names):
+            uris.append(f"data:{item.mime};base64,{data}")
+    values = {"image_mime": inputs[0].mime}
+    if encoded:
+        values.update(image=encoded[0], images=encoded)
+    if uris:
+        values.update(data_uri=uris[0], data_uris=uris)
+    return values
+
+
 def request(profile: Profile, op: Operation, prompt: str, size: str, n: int, inputs: list[Input]) -> dict:
     width, height = dimensions(size)
     fmt = profile.images.response_format
@@ -109,17 +140,7 @@ def request(profile: Profile, op: Operation, prompt: str, size: str, n: int, inp
     if fmt != "omit":
         variables["response_format"] = fmt
     if inputs and op.transport == "json":
-        encoded = [base64.b64encode(item.data).decode("ascii") for item in inputs]
-        if len(inputs) > 1 and not re.search(r"\{\{(?:images|data_uris)\}\}", json.dumps(op.body)):
-            raise Problem("This JSON editing template accepts a single image only.")
-        data_uris = ["data:" + item.mime + ";base64," + b64 for item, b64 in zip(inputs, encoded)]
-        variables.update(
-            image=encoded[0],
-            images=encoded,
-            data_uri=data_uris[0],
-            data_uris=data_uris,
-            image_mime=inputs[0].mime,
-        )
+        variables.update(image_variables(op.variables, inputs))
     if op.body is not None:
         body = render(op.body, variables)
     else:
@@ -141,7 +162,11 @@ def request(profile: Profile, op: Operation, prompt: str, size: str, n: int, inp
 
 def job_id(obj, op: Operation) -> str:
     found = select(obj, op.poll.id)
-    if len(found) != 1 or not re.fullmatch("[a-zA-Z0-9_-][a-zA-Z0-9_.:-]{0,255}", str(found[0])):
+    if (
+        len(found) != 1
+        or type(found[0]) not in (str, int)
+        or not re.fullmatch("[a-zA-Z0-9_-][a-zA-Z0-9_.:-]{0,255}", str(found[0]))
+    ):
         raise Problem("No valid job id. Check poll.id and provider history before submitting again.")
     return str(found[0])
 
@@ -150,16 +175,17 @@ class JobFailed(Problem):
     pass
 
 
-async def poll(profile: Profile, op: Operation, job: str, headers: dict, trace: Transfer):
+async def poll(profile: Profile, op: Operation, job: str, headers: dict, trace: Transfer, client):
     config = op.poll
     url = profile.endpoint(config.path.replace("{id}", quote(job, safe="")))
     while True:
+        trace.mark("Waiting for next poll")
         await asyncio.sleep(config.interval)
-        data = await api_call("GET", url, headers, trace)
+        data = await api_call("GET", url, headers, trace, client=client)
         states = select(data, config.state)
         trace.mark("Check existing job state")
-        if len(states) != 1:
-            raise Problem("Missing job status. Check poll.state.")
+        if len(states) != 1 or not isinstance(states[0], str) or not states[0].strip():
+            raise Problem("Missing or invalid job status. Check poll.state.")
         if states[0] in config.failed:
             raise JobFailed("Provider marked this job failed or cancelled.")
         if states[0] in config.ready:
