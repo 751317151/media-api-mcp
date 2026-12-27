@@ -1,0 +1,275 @@
+{
+  "$defs": {
+    "Auth": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "default": "bearer",
+          "enum": [
+            "bearer",
+            "header",
+            "none"
+          ],
+          "title": "Type",
+          "type": "string"
+        },
+        "header": {
+          "default": "X-API-Key",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,79}$",
+          "title": "Header",
+          "type": "string"
+        },
+        "key_env": {
+          "anyOf": [
+            {
+              "pattern": "^[a-zA-Z_][a-zA-Z_0-9]{0,95}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Key Env"
+        }
+      },
+      "title": "Auth",
+      "type": "object"
+    },
+    "Images": {
+      "additionalProperties": false,
+      "properties": {
+        "generate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Operation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "edit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Operation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "response_format": {
+          "default": "url",
+          "enum": [
+            "url",
+            "b64_json",
+            "omit"
+          ],
+          "title": "Response Format",
+          "type": "string"
+        },
+        "size": {
+          "default": "1024x1024",
+          "title": "Size",
+          "type": "string"
+        },
+        "max_count": {
+          "default": 1,
+          "maximum": 4,
+          "minimum": 1,
+          "title": "Max Count",
+          "type": "integer"
+        }
+      },
+      "title": "Images",
+      "type": "object"
+    },
+    "Operation": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "title": "Path",
+          "type": "string"
+        },
+        "transport": {
+          "default": "json",
+          "enum": [
+            "json",
+            "multipart"
+          ],
+          "title": "Transport",
+          "type": "string"
+        },
+        "body": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Body"
+        },
+        "image_field": {
+          "default": "auto",
+          "pattern": "^(auto|[a-zA-Z_][a-zA-Z0-9_.-]{0,63}(\\[\\])?)$",
+          "title": "Image Field",
+          "type": "string"
+        },
+        "result": {
+          "$ref": "#/$defs/ResultMap"
+        },
+        "poll": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Poll"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "title": "Operation",
+      "type": "object"
+    },
+    "Poll": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "title": "Path",
+          "type": "string"
+        },
+        "id": {
+          "default": "id",
+          "title": "Id",
+          "type": "string"
+        },
+        "state": {
+          "default": "status",
+          "title": "State",
+          "type": "string"
+        },
+        "ready": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Ready",
+          "type": "array"
+        },
+        "failed": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Failed",
+          "type": "array"
+        },
+        "interval": {
+          "default": 3,
+          "maximum": 120,
+          "minimum": 1,
+          "title": "Interval",
+          "type": "number"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "title": "Poll",
+      "type": "object"
+    },
+    "Profile": {
+      "additionalProperties": false,
+      "properties": {
+        "base_url": {
+          "title": "Base Url",
+          "type": "string"
+        },
+        "model": {
+          "default": "",
+          "maxLength": 256,
+          "title": "Model",
+          "type": "string"
+        },
+        "auth": {
+          "$ref": "#/$defs/Auth"
+        },
+        "images": {
+          "$ref": "#/$defs/Images"
+        },
+        "timeout": {
+          "default": 660,
+          "maximum": 3600,
+          "minimum": 10,
+          "title": "Timeout",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "base_url",
+        "images"
+      ],
+      "title": "Profile",
+      "type": "object"
+    },
+    "ResultMap": {
+      "additionalProperties": false,
+      "properties": {
+        "url": {
+          "default": "data.*.url",
+          "title": "Url",
+          "type": "string"
+        },
+        "base64": {
+          "default": "data.*.b64_json",
+          "title": "Base64",
+          "type": "string"
+        }
+      },
+      "title": "ResultMap",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1,
+      "default": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "default": {
+      "type": "string",
+      "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,47}$",
+      "title": "Default"
+    },
+    "profiles": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Profile"
+      },
+      "title": "Profiles",
+      "type": "object"
+    },
+    "output": {
+      "default": "art_source/images",
+      "title": "Output",
+      "type": "string"
+    }
+  },
+  "required": [
+    "default",
+    "profiles"
+  ],
+  "title": "Settings",
+  "type": "object"
+}

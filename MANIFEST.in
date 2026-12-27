@@ -1,0 +1,5 @@
+include README.en.md
+include docs/config.schema.json
+include docs/github-actions.example.yml
+include examples/basic.json examples/profiles.json
+recursive-include tests *.py
